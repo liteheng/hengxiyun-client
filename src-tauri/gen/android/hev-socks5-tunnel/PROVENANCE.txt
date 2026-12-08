@@ -1,0 +1,11 @@
+Official source: https://github.com/heiher/hev-socks5-tunnel
+Commit: 0bdd8569092169ee86d34f0cd341e1180327c3ca
+Recursive submodules:
+src/core d9c3901151692cd890f4a441f84d7c9cdb84540a
+third-part/hev-task-system 9d9ecaeda89b063111def23cce37c4737a5c177d
+third-part/lwip 8115cd6150ab32500db3d4d8bd8ad7ec6648534c
+third-part/yaml 0c82efd10dc67b9e7f159d2c7f5d1dc3c1b5bc11
+Local change: conventional Java_hev_htproxy_TProxyService_* exported aliases appended
+in src/hev-jni.c; upstream JNI_OnLoad/RegisterNatives and lifecycle are retained.
+Build: scripts/android-hev-build.sh (NDK 26.3.11579264, arm64-v8a, API 26)
+Original licenses retained within this source tree and submodules.

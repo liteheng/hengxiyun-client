@@ -1,0 +1,49 @@
+# Secrets and local configuration
+*.keystore
+*.jks
+*.password
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+# Build outputs
+node_modules/
+target/
+ui/dist/
+release-v1.0.0/
+verification/
+repair-artifacts-*
+.repair-current
+**/.gradle/
+**/.kotlin/
+**/build/
+src-tauri/gen/android/.tauri/
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/hev-socks5-tunnel/libs/
+src-tauri/gen/android/hev-socks5-tunnel/obj/
+# Downloaded platform runtimes (see README)
+src-tauri/binaries/*
+src-tauri/gen/android/app/src/main/jniLibs/
+
+# Distributable binaries and downloaded Geo datasets (all platforms)
+*.dmg
+*.exe
+*.apk
+*.so
+*.dll
+*.aab
+*.ipa
+*.p12
+*.pfx
+*.mobileprovision
+*.mmdb
+geoip.dat
+geosite.dat
+# Local caches and private configuration
+**/.cxx/
+**/.idea/
+.dev.vars
+*.local
