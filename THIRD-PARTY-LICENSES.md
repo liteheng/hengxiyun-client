@@ -554,3 +554,8 @@ Geo 数据不因放入本项目而变更许可。MaxMind GeoLite2 数据由 MaxM
 | org.jetbrains.kotlinx:kotlinx-coroutines-bom:1.7.3 | The Apache Software License, Version 2.0 https://www.apache.org/licenses/LICENSE-2.0.txt | https://github.com/Kotlin/kotlinx.coroutines |
 | org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3 | The Apache Software License, Version 2.0 https://www.apache.org/licenses/LICENSE-2.0.txt | https://github.com/Kotlin/kotlinx.coroutines |
 | org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.7.3 | The Apache Software License, Version 2.0 https://www.apache.org/licenses/LICENSE-2.0.txt | https://github.com/Kotlin/kotlinx.coroutines |
+
+
+## Client V2 UI additions (v2.0.0)
+
+The approved Liquid Glass controls by bilalgursen / onemorethink retain their MIT notices verbatim in `ui/src/components/liquid-glass/`. React and React DOM are MIT; Lucide React is ISC; `@ui-sdk/core` and `@ui-sdk/react` are Apache-2.0 (not MIT). Exact installed notices are distributed under `ui/public/licenses/` and readable in the in-app Open Source Licenses modal. Build-only dependencies retain their upstream licenses in their installed packages and lockfile metadata. No upstream component source was rewritten.

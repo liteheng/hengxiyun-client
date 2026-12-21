@@ -4,6 +4,10 @@ import android.Manifest
 import android.app.Activity
 import android.content.*
 import android.net.VpnService
+import android.net.Uri
+import android.graphics.Color
+import java.net.URI
+import androidx.core.view.WindowInsetsControllerCompat
 import android.os.*
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -26,20 +30,31 @@ class MainActivity : TauriActivity() {
             catch (e: Exception) { android.util.Log.e("HengXiVPN", "Geo asset prewarm failed", e) }
         }.apply { name = "mihomo-assets"; isDaemon = true; start() }
         // SDK 34: keep WebView inside status/cutout and navigation bars.
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        applySystemBars()
         pendingPath = savedInstanceState?.getString("vpnConfig")
         if (Build.VERSION.SDK_INT >= 33)
             registerReceiver(receiver, IntentFilter("com.hengxiyun.client.VPN_STATE"), RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(receiver, IntentFilter("com.hengxiyun.client.VPN_STATE"))
     }
+    private fun applySystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        window.statusBarColor = Color.parseColor("#070b12")
+        window.navigationBarColor = Color.parseColor("#070b12")
+        window.decorView.setBackgroundColor(Color.parseColor("#070b12"))
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+    }
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         webView.settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
         webView.clearCache(true)
+        webView.setBackgroundColor(Color.parseColor("#070b12"))
         webView.settings.textZoom = 100
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = false
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        applySystemBars()
         web = webView
         webView.addJavascriptInterface(Bridge(), "HengXiAndroid")
     }
@@ -67,6 +82,26 @@ class MainActivity : TauriActivity() {
         if (requestCode == 910) prepareVpn()
     }
     inner class Bridge {
+        @JavascriptInterface fun openExternal(url: String): Boolean {
+            val uri = try { URI(url) } catch (_: Exception) { return false }
+            if (!uri.scheme.equals("https", ignoreCase = true) || uri.rawUserInfo != null ||
+                uri.host.isNullOrEmpty() || (uri.port != -1 && uri.port != 443) ||
+                uri.host.lowercase() !in setOf("account.litehengrui.top", "t.me")) return false
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return try {
+                if (intent.resolveActivity(packageManager) == null || isFinishing || isDestroyed) return false
+                // Never wait for the UI thread here: WebView blocks it during a
+                // synchronous JS interface call. Acknowledge the actual launch by event.
+                runOnUiThread {
+                    val ok = try { startActivity(intent); true } catch (_: Exception) { false }
+                    val detail = JSONObject().put("url", url).put("ok", ok).toString()
+                    web?.evaluateJavascript("window.dispatchEvent(new CustomEvent('hengxi-external',{detail:$detail}))", null)
+                }
+                true
+            } catch (_: Exception) { false }
+        }
         @JavascriptInterface fun prepareAndStartVpn(configPath: String): String {
             val file = File(configPath).canonicalFile
             if (file != File(filesDir, "mihomo/config.yaml").canonicalFile || !file.isFile)

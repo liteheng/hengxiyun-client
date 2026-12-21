@@ -2,7 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
-const source=fs.readFileSync('ui/public/app.js','utf8');
+const source=fs.readFileSync('ui/src/native.mjs','utf8');
 function fixture(state='started',readyFailure=false) {
   const events=new EventTarget(), calls=[], stops=[];
   const window={
@@ -26,7 +26,7 @@ function fixture(state='started',readyFailure=false) {
   };
   const context={window,setTimeout,clearTimeout,Error,JSON,forceOff(){},fail(){}};
   vm.createContext(context);
-  vm.runInContext(source.slice(source.indexOf('async function invoke('),source.indexOf('showIsland=function')),context);
+  vm.runInContext(source.slice(source.indexOf('async function invoke('),source.indexOf('export function safeExternal')),context);
   return {context,window,calls,stops,invoke:(...args)=>context.invoke(...args)};
 }
 test('desktop connect/disconnect remains direct invoke with unchanged arguments',async()=>{

@@ -73,6 +73,7 @@ class HengXiVpnService : VpnService() {
                 File(dir, "mihomo.log").writeText("")
                 val config = File(configPath ?: error("配置路径为空")).canonicalFile
                 require(config == File(dir, "config.yaml").canonicalFile && config.isFile) { "配置路径必须为应用私有 config.yaml" }
+                val useIpv6 = Regex("(?m)^ipv6: true\\s*$").containsMatchIn(config.readText())
                 prepareAssets(applicationContext)
                 val pb = ProcessBuilder(applicationInfo.nativeLibraryDir + "/libmihomo.so",
                     "-d", dir.absolutePath, "-f", config.absolutePath)
@@ -105,6 +106,7 @@ class HengXiVpnService : VpnService() {
                 tproxyFile.writeText("""
                     tunnel:
                       mtu: 8500
+                      ${if (useIpv6) "ipv6: 'fd00:198:18::1'" else ""}
                     socks5:
                       port: 17890
                       address: 127.0.0.1
@@ -122,6 +124,7 @@ class HengXiVpnService : VpnService() {
                 val builder = Builder().setSession("恒汐云").addAddress("198.18.0.1", 30)
                     .addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2")
                     .setMtu(8500).addDisallowedApplication(packageName)
+                if (useIpv6) builder.addAddress("fd00:198:18::1", 126).addRoute("::", 0)
                 if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
                 val pfd = builder.establish() ?: error("系统未授权 VPN")
                 synchronized(this) {

@@ -25,8 +25,8 @@ android {
         minSdk = 26
         ndk { abiFilters += "arm64-v8a" }
         targetSdk = 34
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1000008").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "2000000").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "2.0.0")
     }
     buildTypes {
         getByName("debug") {

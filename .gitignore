@@ -47,3 +47,18 @@ geosite.dat
 **/.idea/
 .dev.vars
 *.local
+
+# Private review, release staging and preview artifacts
+release-*/
+verification/
+preview-*.html
+V2-INTEGRATION-REPORT.md
+OPEN-SOURCE-AUDIT.local.*
+*.har
+*.hprof
+*.dSYM/
+.wrangler/
+/state.json
+/config.yaml
+*.pcap
+*.pcapng

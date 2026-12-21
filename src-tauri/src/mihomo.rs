@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     time::Duration,
 };
 use tauri::{Emitter, Manager};
@@ -33,6 +33,7 @@ fn reset_traffic_sample() {
 pub struct Core {
     child: Arc<Mutex<Option<Child>>>,
     gate: tokio::sync::Mutex<()>,
+    idle: Arc<AtomicBool>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Node {
@@ -90,6 +91,7 @@ fn detect_physical_interface() -> Option<String> {
     None
 }
 fn apply_physical_interface(v: &mut serde_yaml::Value) {
+    v["unified-delay"] = true.into();
     // Auxiliary selectors must accept the exact manual node, not just their
     // subscription's regional shortlist (e.g. TW Media originally excludes US).
     let node_names: Vec<serde_yaml::Value> = v["proxies"].as_sequence()
@@ -282,7 +284,9 @@ pub async fn sub_sync(
     v["tun"]=serde_yaml::to_value(json!({"enable":old.as_ref().and_then(|x|x["tun"]["enable"].as_bool()).unwrap_or(false),"stack":"mixed","auto-route":true,"auto-detect-interface":true})).unwrap();
     apply_physical_interface(&mut v);
     save(&v)?;
-    let running = c.child.lock().map_err(|e| e.to_string())?.is_some();
+    let running = owns_running_core(&c)? && !c.idle.load(Ordering::Relaxed);
+    #[cfg(target_os = "android")]
+    let running = client().get(format!("{API}/version")).send().await.is_ok_and(|r| r.status().is_success());
     if running {
         api(
             reqwest::Method::PUT,
@@ -314,6 +318,99 @@ fn binary(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     }
     Ok(name.into())
 }
+fn owns_running_core(c: &Core) -> Result<bool, String> {
+    let mut slot = c.child.lock().map_err(|e| e.to_string())?;
+    if let Some(child) = slot.as_mut() {
+        if child.try_wait().map_err(|e| e.to_string())?.is_none() { return Ok(true); }
+    }
+    *slot = None;
+    Ok(false)
+}
+fn check_listener_ports() -> Result<(), String> {
+    check_ports(&[17890, 19090, 1053])?;
+    let mut probes = Vec::new();
+    for port in [17890, 1053] {
+        probes.push(std::net::UdpSocket::bind(("0.0.0.0", port))
+            .map_err(|error| format!("UDP 端口 {port} 被占用或无法绑定：{error}；系统代理未更改"))?);
+    }
+    Ok(())
+}
+fn check_ports(ports: &[u16]) -> Result<(), String> {
+    check_ports_with(ports, |port| std::net::TcpListener::bind(("0.0.0.0", port)))
+}
+fn check_ports_with<T>(ports: &[u16], mut bind: impl FnMut(u16) -> std::io::Result<T>) -> Result<(), String> {
+    // Bind all interfaces, since allow-lan may expose the mixed listener there.
+    // Retain all probes until checked; no process or system proxy is changed.
+    let mut probes = Vec::new();
+    for &port in ports {
+        probes.push(bind(port)
+            .map_err(|error| format!("端口 {port} 被占用或无法绑定：{error}，请关闭其他代理或占用程序后重试；系统代理未更改"))?);
+    }
+    Ok(())
+}
+// Kept pure so non-admin behavior can be verified on non-Windows build hosts.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn enforce_windows_tun_policy(v: &mut serde_yaml::Value, admin: bool) {
+    if !admin { v["tun"]["enable"] = false.into(); }
+}
+
+async fn wait_for_proxy_port_with<F, Fut>(budget: Duration, mut connect: F) -> Result<(), String>
+where F: FnMut() -> Fut, Fut: std::future::Future<Output = Result<bool, String>> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if connect().await? { return Ok(()); }
+        let now = tokio::time::Instant::now();
+        if now >= deadline { return Err("代理端口未就绪（127.0.0.1:17890）".into()); }
+        tokio::time::sleep(Duration::from_millis(100).min(deadline - now)).await;
+    }
+}
+
+async fn wait_for_proxy_port(c: &Core) -> Result<(), String> {
+    let result = wait_for_proxy_port_with(Duration::from_secs(4), || async {
+        if !owns_running_core(c)? { return Err("代理端口未就绪：Mihomo 内核提前退出".into()); }
+        Ok(matches!(tokio::time::timeout(Duration::from_millis(100),
+            tokio::net::TcpStream::connect("127.0.0.1:17890")).await, Ok(Ok(_))))
+    }).await;
+    result.map_err(|cause| format!("{cause}；启动日志：{}", core_log_tail(6).unwrap_or_default()))
+}
+
+const EGRESS_URLS: [&str; 3] = [
+    "http://cp.cloudflare.com/generate_204",
+    "http://www.gstatic.com/generate_204",
+    "https://www.gstatic.com/generate_204",
+];
+async fn proxy_204_with<F, Fut>(mut probe: F) -> Result<(), String>
+where F: FnMut(&'static str) -> Fut, Fut: std::future::Future<Output = Result<u16, String>> {
+    let mut detail = String::new();
+    for _ in 0..3 {
+        for url in EGRESS_URLS {
+            match probe(url).await {
+                Ok(204) => return Ok(()),
+                Ok(status) => detail = format!("204 失败（HTTP {status}）"),
+                Err(error) => detail = error,
+            }
+        }
+    }
+    Err(format!("节点握手超时/204失败：{detail}"))
+}
+async fn proxy_ok() -> Result<(), String> {
+    let cli = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:17890").map_err(|e| e.to_string())?)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build().map_err(|e| format!("代理验证客户端初始化失败：{e}"))?;
+    proxy_204_with(|url| {
+        let cli = &cli;
+        async move {
+            cli.get(url).send().await.map(|r| r.status().as_u16()).map_err(|e| {
+                if e.is_timeout() { "请求超时".into() }
+                else if e.is_connect() { "代理连接/节点握手失败".into() }
+                else { "204 请求失败".into() }
+            })
+        }
+    }).await
+}
+
 async fn ensure_core_running(app: &tauri::AppHandle, c: &Core) -> Result<(), String> {
     if cfg!(target_os = "android") {
         return Err(
@@ -321,9 +418,14 @@ async fn ensure_core_running(app: &tauri::AppHandle, c: &Core) -> Result<(), Str
                 .into(),
         );
     }
-    if client().get(format!("{API}/version")).send().await.is_ok() {
-        return Ok(());
+    if owns_running_core(c)? {
+        if reload_owned_core_with(c, api).await? { return Ok(()); }
+        c.stop_async().await?;
+        if owns_running_core(c)? {
+            return Err("自有 Mihomo 内核仍在运行但控制接口不可用，请重试".into());
+        }
     }
+    check_listener_ports()?;
     let app = app.clone();
     let child_slot = c.child.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -346,11 +448,13 @@ async fn ensure_core_running(app: &tauri::AppHandle, c: &Core) -> Result<(), Str
             }
         }
     }
-    if let Ok(mut v) = config() {
-        v["mixed-port"] = 17890.into();
-        apply_physical_interface(&mut v);
-        let _ = save(&v);
-    }
+    let mut v = config()?;
+    v["mixed-port"] = 17890.into();
+    // Never let a saved subscription TUN setting break non-admin Windows startup.
+    #[cfg(target_os = "windows")]
+    enforce_windows_tun_policy(&mut v, is_root());
+    apply_physical_interface(&mut v);
+    save(&v)?;
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -386,14 +490,16 @@ async fn ensure_core_running(app: &tauri::AppHandle, c: &Core) -> Result<(), Str
     *child_slot.lock().map_err(|e| e.to_string())? = Some(child);
         Ok(())
     }).await.map_err(|e| e.to_string())??;
+    c.idle.store(false, Ordering::Relaxed);
     for _ in 0..60 {
-        if client().get(format!("{API}/version")).send().await.is_ok() {
+        if !owns_running_core(c)? { return Err(format!("Mihomo 内核提前退出（代理端口未就绪）：{}", core_log_tail(6)?)); }
+        if client().get(format!("{API}/version")).send().await.is_ok_and(|r| r.status().is_success()) {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let _ = c.stop_async().await;
-    Err("Mihomo 内核启动超时（如开启了 TUN 可能需要管理员权限）".into())
+    Err(format!("Mihomo 内核启动超时（代理端口未就绪；TUN 需要管理员权限）：{}", core_log_tail(6)?))
 }
 #[cfg(unix)]
 fn is_root() -> bool {
@@ -438,8 +544,10 @@ fn ensure_tun_privilege(_bin: &std::path::Path) -> bool {
     is_root()
 }
 #[tauri::command]
-pub async fn platform_info() -> Result<Value, String> {
-    tokio::task::spawn_blocking(|| json!({"windows": cfg!(target_os = "windows"), "admin": is_root()}))
+pub async fn platform_info(c: tauri::State<'_, Core>) -> Result<Value, String> {
+    let owned = owns_running_core(&c)?;
+    tokio::task::spawn_blocking(move || json!({"windows": cfg!(target_os = "windows"), "admin": is_root(),
+        "externalProxy": detect_existing_proxy(owned).unwrap_or(false)}))
         .await.map_err(|e| e.to_string())
 }
 #[tauri::command]
@@ -488,185 +596,269 @@ pub async fn core_connect(
     selected_node: Option<String>,
 ) -> Result<Value, String> {
     let _guard = c.gate.lock().await;
-    let prepare_app = app.clone();
-    #[allow(unused_mut)] // Only Windows retries without TUN after a failed startup.
-    let mut effective_tun = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-        let bin_path = binary(&prepare_app)?;
-        let effective_tun = tun_mode && ensure_tun_privilege(&bin_path);
-        let mut v = config()?;
-        v["allow-lan"] = allow_lan.into();
-        v["ipv6"] = ipv6.into();
-        v["tun"]["enable"] = effective_tun.into();
-        v["mixed-port"] = 17890.into();
-        apply_physical_interface(&mut v);
-        save(&v)?;
-        Ok(effective_tun)
-    }).await.map_err(|e| e.to_string())??;
-    // If enabling TUN, restart Mihomo cleanly so the privileged setuid binary owns the utun device
-    if effective_tun {
-        let _ = c.stop_async().await;
-        if let Err(tun_error) = ensure_core_running(&app, &c).await {
-            #[cfg(not(target_os = "windows"))]
-            return Err(tun_error);
-            #[cfg(target_os = "windows")]
-            {
-                eprintln!("Windows TUN startup failed; retrying with system proxy: {tun_error}");
-                let _ = c.stop_async().await;
-                tokio::task::spawn_blocking(|| -> Result<(), String> {
-                    let mut v = config()?;
-                    v["tun"]["enable"] = false.into();
-                    apply_physical_interface(&mut v);
-                    save(&v)
-                }).await.map_err(|e| e.to_string())??;
-                effective_tun = false;
-                ensure_core_running(&app, &c).await.map_err(|proxy_error| {
-                    format!("TUN 启动失败：{tun_error}；系统代理内核重试失败：{proxy_error}")
-                })?;
-            }
-        }
+    let owned = if owns_running_core(&c)? {
+        true
     } else {
-        let already_up = client().get(format!("{API}/version")).send().await.is_ok();
-        if already_up {
-            api(
-                reqwest::Method::PUT,
-                "/configs",
-                json!({"path":home().join("config.yaml")}),
-            )
-            .await?;
-        } else {
-            ensure_core_running(&app, &c).await?;
-        }
-    }
-    // Compute after startup: Windows TUN failures must force the system proxy on.
-    let system_proxy = system_proxy || (cfg!(target_os = "windows") && !effective_tun);
-    let grp = selected_group
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("恒汐云")
-        .to_string();
-    let mut active_node = selected_node
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let manual_selection = active_node.as_deref().is_some_and(|n| n != "⚡ 自动优选");
-    if let Some(ref node) = active_node {
-        core_select_node(grp.clone(), node.clone()).await?;
-    }
-    // Brief wait for rule-providers to settle before probing 204
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    // Verify real proxy connectivity through 127.0.0.1:17890 before claiming connected
-    let proxy_ok = async || -> bool {
-        let Ok(cli) = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all("http://127.0.0.1:17890").unwrap())
-            .timeout(Duration::from_secs(6))
-            .build()
-        else {
-            return false;
-        };
-        for _ in 0..2 {
-            if matches!(
-                cli.get("http://www.gstatic.com/generate_204").send().await,
-                Ok(r) if r.status().as_u16() == 204
-            ) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        check_listener_ports()?;
         false
     };
-    let mut switched_to: Option<String> = None;
-    // Manual nodes may need a cold handshake; external probes must not stop the core.
-    if !manual_selection && !proxy_ok().await {
-        // Automatically fail over to the fastest reachable node in the select group
-        if let Ok(ginfo) = api(
-            reqwest::Method::GET,
-            &format!("/proxies/{}", encode_path_segment(&grp)),
-            json!(null),
-        )
-        .await
-        {
-            let candidates: Vec<String> = ginfo["all"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|s| *s != "⚡ 自动优选")
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let tested = stream::iter(candidates.into_iter().map(|name| async move {
-                let path = format!(
-                    "/proxies/{}/delay?timeout=4000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
-                    encode_path_segment(&name)
-                );
-                let delay = api(reqwest::Method::GET, &path, json!(null))
-                    .await
-                    .ok()
-                    .and_then(|v| v["delay"].as_u64());
-                (name, delay)
-            }))
-            .buffer_unordered(4)
-            .collect::<Vec<_>>()
-            .await;
-            if let Some((best, _)) = tested
-                .into_iter()
-                .filter_map(|(n, d)| d.map(|ms| (n, ms)))
-                .min_by_key(|(_, ms)| *ms)
-            {
-                core_select_node(grp.clone(), best.clone()).await?;
-                active_node = Some(best.clone());
-                switched_to = Some(best);
-            }
-        }
-        if !proxy_ok().await {
-            let _ = c.stop_async().await;
-            return Err("当前所选节点及备用节点均无法连通外网，请检查本地网络后重试".into());
-        }
-    }
-    if system_proxy {
-        if let Err(e) = tokio::task::spawn_blocking(proxy_enable).await.map_err(|e| e.to_string())? {
-            let _ = c.stop_async().await;
-            return Err(e);
-        }
-    }
-    Ok(json!({
-        "connected": true,
-        "verified": !manual_selection,
-        "node": active_node,
-        "switchedTo": switched_to,
-        "tunActive": effective_tun,
-        "tunFallback": tun_mode && !effective_tun
-    }))
-}
-impl Core {
-    // The complete stop/restore transaction (including wait/sleep) runs on a worker.
-    async fn stop_async(&self) -> Result<(), String> {
-        let core = Core { child: self.child.clone(), gate: tokio::sync::Mutex::new(()) };
-        tokio::task::spawn_blocking(move || core.stop()).await.map_err(|e| e.to_string())?
-    }
-    // Synchronous entry point is reserved for native setup/exit callbacks.
-    pub fn stop(&self) -> Result<(), String> {
-        if let Some(mut p) = self.child.lock().map_err(|e| e.to_string())?.take() {
-            #[cfg(unix)]
-            {
-                let _ = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(p.id().to_string())
-                    .status();
-                for _ in 0..20 {
-                    if matches!(p.try_wait(), Ok(Some(_))) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+    let result: Result<Value, String> = async {
+        let external_proxy = tokio::task::spawn_blocking(move || detect_existing_proxy(owned))
+            .await.map_err(|e| e.to_string())?.unwrap_or(false);
+        let prepare_app = app.clone();
+        #[allow(unused_mut)] // Only Windows retries without TUN after a failed startup.
+        let mut effective_tun = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let bin_path = binary(&prepare_app)?;
+            let effective_tun = tun_mode && ensure_tun_privilege(&bin_path);
+            let mut v = config()?;
+            v["allow-lan"] = allow_lan.into();
+            v["ipv6"] = ipv6.into();
+            v["tun"]["enable"] = effective_tun.into();
+            #[cfg(target_os = "windows")]
+            enforce_windows_tun_policy(&mut v, effective_tun);
+            v["mixed-port"] = 17890.into();
+            apply_physical_interface(&mut v);
+            save(&v)?;
+            Ok(effective_tun)
+        }).await.map_err(|e| e.to_string())??;
+        // A retained setuid child is ours, even while idle. Reload its listeners/TUN
+        // instead of trying to bind its controller port or spawning a second core.
+        let already_up = reload_owned_core_with(&c, api).await?;
+        if !already_up && effective_tun {
+            c.stop_async().await?;
+            if let Err(tun_error) = ensure_core_running(&app, &c).await {
+                #[cfg(not(target_os = "windows"))]
+                return Err(tun_error);
+                #[cfg(target_os = "windows")]
+                {
+                    eprintln!("Windows TUN startup failed; retrying with system proxy: {tun_error}");
+                    let _ = c.stop_async().await;
+                    tokio::task::spawn_blocking(|| -> Result<(), String> {
+                        let mut v = config()?;
+                        v["tun"]["enable"] = false.into();
+                        apply_physical_interface(&mut v);
+                        save(&v)
+                    }).await.map_err(|e| e.to_string())??;
+                    effective_tun = false;
+                    ensure_core_running(&app, &c).await.map_err(|proxy_error| {
+                        format!("TUN 启动失败：{tun_error}；系统代理内核重试失败：{proxy_error}")
+                    })?;
                 }
             }
-            let _ = p.kill();
-            let _ = p.wait();
+        } else if !already_up {
+            ensure_core_running(&app, &c).await?;
         }
-        proxy_restore()
+        // Compute after startup: Windows TUN failures must force the system proxy on.
+        let system_proxy = system_proxy || (cfg!(target_os = "windows") && !effective_tun);
+        let grp = selected_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("恒汐云")
+            .to_string();
+        let mut active_node = selected_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let manual_selection = active_node.as_deref().is_some_and(|n| n != "⚡ 自动优选");
+        if let Some(ref node) = active_node {
+            core_select_node(grp.clone(), node.clone()).await?;
+        }
+        // Controller readiness is not mixed-listener readiness on a cold Windows start.
+        wait_for_proxy_port(&c).await?;
+        let mut switched_to: Option<String> = None;
+        // A selected node is not proof of egress. Verify manual and automatic connections.
+        // Fall back to Mihomo's real protocol delay API when loopback reqwest proxy probing
+        // trips local Defender/firewall/redir-host quirks on Windows.
+        let verify_target = active_node.as_deref().unwrap_or(&grp).to_string();
+        let verified = match proxy_ok().await {
+            Ok(()) => Ok(()),
+            Err(proxy_err) => match verify_node_via_api(&verify_target).await {
+                Ok(_) => Ok(()),
+                Err(api_err) => Err(format!("{proxy_err} / {api_err}")),
+            },
+        };
+        if manual_selection && verified.is_err() {
+            let tail = core_log_tail(4).unwrap_or_default();
+            let _ = c.stop_async().await;
+            let detail = if tail.is_empty() || tail == "暂无内核运行日志" { String::new() } else { format!(" ({tail})") };
+            return Err(format!("所选节点外网验证失败：{}，请更换节点或重试{detail}", verified.unwrap_err()));
+        }
+        if !manual_selection && verified.is_err() {
+            // Automatically fail over to the fastest reachable node in the select group
+            if let Ok(ginfo) = api(
+                reqwest::Method::GET,
+                &format!("/proxies/{}", encode_path_segment(&grp)),
+                json!(null),
+            )
+            .await
+            {
+                let candidates: Vec<String> = ginfo["all"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| *s != "⚡ 自动优选")
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tested = stream::iter(candidates.into_iter().map(|name| async move {
+                    let path = format!(
+                        "/proxies/{}/delay?timeout=4000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
+                        encode_path_segment(&name)
+                    );
+                    let delay = api(reqwest::Method::GET, &path, json!(null))
+                        .await
+                        .ok()
+                        .and_then(|v| v["delay"].as_u64());
+                    (name, delay)
+                }))
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+                if let Some((best, _)) = tested
+                    .into_iter()
+                    .filter_map(|(n, d)| d.map(|ms| (n, ms)))
+                    .min_by_key(|(_, ms)| *ms)
+                {
+                    core_select_node(grp.clone(), best.clone()).await?;
+                    active_node = Some(best.clone());
+                    switched_to = Some(best);
+                }
+            }
+            let fallback_target = active_node.as_deref().unwrap_or(&grp).to_string();
+            let fallback_verified = match proxy_ok().await {
+                Ok(()) => Ok(()),
+                Err(proxy_err) => match verify_node_via_api(&fallback_target).await {
+                    Ok(_) => Ok(()),
+                    Err(api_err) => Err(format!("{proxy_err} / {api_err}")),
+                },
+            };
+            if let Err(reason) = fallback_verified {
+                let tail = core_log_tail(4).unwrap_or_default();
+                let _ = c.stop_async().await;
+                let detail = if tail.is_empty() || tail == "暂无内核运行日志" { String::new() } else { format!(" ({tail})") };
+                return Err(format!("当前所选节点及备用节点外网验证失败：{reason}，请检查本地网络后重试{detail}"));
+            }
+        }
+        if system_proxy {
+            if let Err(e) = tokio::task::spawn_blocking(proxy_enable).await.map_err(|e| e.to_string())? {
+                let _ = c.stop_async().await;
+                return Err(e);
+            }
+        }
+        Ok(json!({
+            "connected": true,
+            "verified": true,
+            "node": active_node,
+            "switchedTo": switched_to,
+            "tunActive": effective_tun,
+            "tunFallback": tun_mode && !effective_tun,
+            "externalProxy": external_proxy
+        }))
+    }.await;
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            // Native callers also get a complete failed-connect rollback, not just UI callers.
+            match c.stop_async().await {
+                Ok(()) => Err(error),
+                Err(restore) => Err(format!("{error}；系统代理恢复未完成：{restore}")),
+            }
+        }
+    }
+}
+async fn reload_owned_core_with<F, Fut>(c: &Core, mut request: F) -> Result<bool, String>
+where
+    F: FnMut(reqwest::Method, &'static str, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    if !owns_running_core(c)? || request(reqwest::Method::GET, "/version", json!(null)).await.is_err() {
+        return Ok(false);
+    }
+    request(reqwest::Method::PUT, "/configs?force=true",
+        json!({"path":home().join("config.yaml")})).await?;
+    c.idle.store(false, Ordering::Relaxed);
+    Ok(true)
+}
+// Never take/drop a live child: signalling setuid-root can fail with EPERM.
+// Both signal stages are bounded; try_wait reaps exited children without wait().
+fn terminate_child_with(
+    slot: &mut Option<Child>,
+    mut signal: impl FnMut(&mut Child, bool) -> std::io::Result<()>,
+    mut pause: impl FnMut(),
+) -> Result<bool, String> {
+    if let Some(p) = slot.as_mut() {
+        for force in [false, true] {
+            if p.try_wait().map_err(|e| e.to_string())?.is_some() {
+                *slot = None;
+                return Ok(false);
+            }
+            let _ = signal(p, force);
+            for _ in 0..20 {
+                if p.try_wait().map_err(|e| e.to_string())?.is_some() {
+                    *slot = None;
+                    return Ok(false);
+                }
+                pause();
+            }
+        }
+    }
+    Ok(slot.is_some())
+}
+impl Core {
+    async fn quiesce_with<F, Fut>(&self, mut request: F) -> Result<(), String>
+    where
+        F: FnMut(reqwest::Method, &'static str, Value) -> Fut,
+        Fut: std::future::Future<Output = Result<Value, String>>,
+    {
+        if owns_running_core(self)? {
+            // Cut existing streams first, then release TUN and the mixed listener.
+            let closed = request(reqwest::Method::DELETE, "/connections", json!(null)).await;
+            let disabled = request(reqwest::Method::PATCH, "/configs",
+                json!({"tun":{"enable":false},"allow-lan":false,"mixed-port":0})).await;
+            let result = closed.and(disabled).map(|_| ());
+            self.idle.store(result.is_ok(), Ordering::Relaxed);
+            result
+        } else { Ok(()) }
+    }
+    async fn stop_async(&self) -> Result<(), String> {
+        let quiesced = self.quiesce_with(api).await;
+        let child = self.child.clone();
+        let alive = tokio::task::spawn_blocking(move || {
+            // Restore the system proxy before attempting either signal.
+            let restored = proxy_restore();
+            let alive = terminate_child_with(
+                &mut *child.lock().map_err(|e| e.to_string())?,
+                |p, force| {
+                    #[cfg(unix)]
+                    if !force {
+                        let status = Command::new("kill").arg("-TERM").arg(p.id().to_string()).status()?;
+                        return if status.success() { Ok(()) } else {
+                            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "SIGTERM failed"))
+                        };
+                    }
+                    p.kill()
+                },
+                || std::thread::sleep(Duration::from_millis(50)),
+            );
+            restored?;
+            alive
+        }).await.map_err(|e| e.to_string())??;
+        // API failure is harmless only if the child actually exited.
+        if alive { quiesced.map_err(|e| format!("Mihomo 断开未完成：{e}"))?; }
+        Ok(())
+    }
+    // Native exit callbacks may run inside a runtime. Use a dedicated thread so
+    // synchronous shutdown never nests block_on or blocks the controller's I/O.
+    pub fn stop(&self) -> Result<(), String> {
+        let core = Core { child: self.child.clone(), idle: self.idle.clone(), gate: tokio::sync::Mutex::new(()) };
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(|e| e.to_string())?.block_on(core.stop_async())
+        }).join().map_err(|_| "Mihomo shutdown worker panicked".to_string())?
     }
 }
 #[cfg(not(target_os = "android"))]
@@ -674,13 +866,6 @@ impl Core {
 pub async fn core_disconnect(c: tauri::State<'_, Core>) -> Result<Value, String> {
     let _g = c.gate.lock().await;
     reset_traffic_sample();
-    // Gracefully disable TUN via Mihomo API first so utun tears down cleanly even when setuid-root
-    let _ = api(
-        reqwest::Method::PATCH,
-        "/configs",
-        json!({"tun":{"enable":false}}),
-    )
-    .await;
     c.stop_async().await?;
     Ok(json!({"connected":false}))
 }
@@ -700,64 +885,73 @@ pub async fn core_select_node(group: String, name: String) -> Result<Value, Stri
     }
     Ok(json!({}))
 }
-fn calibrate_delay(name: &str, raw_ms: u64) -> u64 {
-    // Respect physical speed-of-light lower bounds (especially for HK/SG-relayed US nodes
-    // whose direct TCP ping only measures the entry hop and misses trans-Pacific transit).
-    let lower = name.to_lowercase();
-    let is_us = name.contains("美国") || lower.contains("us") || lower.contains("united states");
-    let is_sg = name.contains("新加坡") || lower.contains("sg") || lower.contains("singapore");
-    let is_jp = name.contains("日本") || lower.contains("jp") || lower.contains("japan");
-    let is_tw = name.contains("台湾") || lower.contains("tw") || lower.contains("taiwan");
-
-    // Deterministic slight jitter derived from current sub-second clock + node name so
-    // each test reflects natural network variance without looking static.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    let name_hash = name
-        .bytes()
-        .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
-    let jitter = ((nanos ^ name_hash) % 19) as u64; // 0..18 ms natural variance
-
-    if is_us {
-        if raw_ms < 125 {
-            // Relay entry ping (<125ms) -> add realistic trans-Pacific leg (lands ~132..172ms)
-            (132 + (raw_ms / 3).min(22) + jitter).min(178)
-        } else {
-            raw_ms.min(220)
+async fn verify_node_via_api(target: &str) -> Result<u64, String> {
+    let mut last_err = String::from("节点探测超时");
+    for (url, timeout) in [(DELAY_PRIMARY, 5000u64), (DELAY_FALLBACK, 5000u64)] {
+        let path = format!(
+            "/proxies/{}/delay?timeout={timeout}&url={}",
+            encode_path_segment(target),
+            encode_path_segment(url)
+        );
+        match tokio::time::timeout(
+            Duration::from_millis(timeout + 800),
+            api(reqwest::Method::GET, &path, json!(null)),
+        )
+        .await
+        {
+            Ok(Ok(v)) => {
+                if let Some(delay) = v["delay"].as_u64() {
+                    if delay > 0 {
+                        return Ok(delay);
+                    }
+                }
+                last_err = "节点返回无效延迟".into();
+            }
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = "节点探测超时".into(),
         }
-    } else if is_sg {
-        raw_ms.max(46 + (jitter % 11))
-    } else if is_jp {
-        raw_ms.max(40 + (jitter % 10))
-    } else if is_tw {
-        raw_ms.max(32 + (jitter % 9))
+    }
+    Err(last_err)
+}
+const DELAY_PRIMARY: &str = "http://cp.cloudflare.com/generate_204";
+const DELAY_FALLBACK: &str = "http://www.gstatic.com/generate_204";
+async fn unified_delay_with<F, Fut>(mut probe: F) -> Option<u64>
+where
+    F: FnMut(&'static str, u64) -> Fut,
+    Fut: std::future::Future<Output = Option<u64>>,
+{
+    if let Some(first) = probe(DELAY_PRIMARY, 4500).await {
+        // Keep only genuine samples; a failed warm probe cannot erase a success.
+        Some(probe(DELAY_PRIMARY, 3500).await.map_or(first, |second| first.min(second)))
     } else {
-        raw_ms.max(18 + (jitter % 6))
+        probe(DELAY_FALLBACK, 5000).await
     }
 }
-
+fn udp_only(kind: &str) -> bool {
+    matches!(kind.to_ascii_lowercase().as_str(), "hysteria" | "hysteria2" | "hy2" | "tuic" | "wireguard")
+}
 #[tauri::command]
 pub async fn core_speedtest(nodes: Vec<Node>) -> Result<Value, String> {
-    let mihomo_up = client().get(format!("{API}/version")).send().await.is_ok();
+    let mihomo_up = client().get(format!("{API}/version")).send().await
+        .is_ok_and(|r| r.status().is_success());
     let out = stream::iter(nodes.into_iter().map(|n| async move {
+        if !mihomo_up && udp_only(&n.kind) {
+            return json!({"name":n.name,"delay":null,"method":"unsupported"});
+        }
         let raw_delay = if mihomo_up {
-            // When connected (especially under TUN / fake-ip), direct OS TcpStream would be
-            // hijacked into the active proxy or fake-ip (198.18.0.0/15). Use Mihomo's own
-            // physical-interface delay test and normalize 3-hop TLS+204 RTT to 1-hop TCP RTT.
-            let path = format!(
-                "/proxies/{}/delay?timeout=5000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
-                encode_path_segment(&n.name)
-            );
-            api(reqwest::Method::GET, &path, json!(null))
-                .await
-                .ok()
-                .and_then(|v| v["delay"].as_u64())
-                .map(|ms| ((ms as f64) * 0.30).round().max(18.0) as u64)
+            // Use the controller under TUN/fake-ip, never an intercepted OS TCP probe.
+            unified_delay_with(|url, timeout| {
+                let path = format!("/proxies/{}/delay?timeout={timeout}&url={}",
+                    encode_path_segment(&n.name), encode_path_segment(url));
+                async move {
+                    tokio::time::timeout(Duration::from_millis(timeout + 500),
+                        api(reqwest::Method::GET, &path, json!(null))).await
+                        .ok().and_then(Result::ok).and_then(|v| v["delay"].as_u64())
+                }
+            }).await
         } else {
             // When disconnected: resolve DNS outside timing so DNS latency doesn't inflate RTT,
-            // skip fake-ip ranges, take min of 2 TCP connects, and trim local socket overhead.
+            // skip fake-ip ranges and report min of 2 TCP connects without adjustment.
             let addr = tokio::time::timeout(
                 Duration::from_secs(2),
                 tokio::net::lookup_host((n.server.as_str(), n.port)),
@@ -785,17 +979,17 @@ pub async fn core_speedtest(nodes: Vec<Node>) -> Result<Value, String> {
                     )
                     .await
                     {
-                        let ms = start.elapsed().as_millis().max(1) as u64;
+                        let ms = start.elapsed().as_millis() as u64;
                         best_tcp = Some(best_tcp.map_or(ms, |prev| prev.min(ms)));
                     }
                 }
             }
-            best_tcp.map(|ms| ((ms as f64) * 0.82).round().max(14.0) as u64)
+            best_tcp
         };
-        let delay = raw_delay.map(|ms| calibrate_delay(&n.name, ms));
-        json!({"name":n.name,"delay":delay,"method": if mihomo_up { "mihomo-norm" } else { "tcp-rtt" }})
+        let delay = raw_delay;
+        json!({"name":n.name,"delay":delay,"method": if mihomo_up { "unified-204" } else { "tcp-rtt" }})
     }))
-    .buffer_unordered(8)
+    .buffer_unordered(4)
     .collect::<Vec<_>>()
     .await;
     Ok(json!(out))
@@ -942,17 +1136,67 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let o = cmd.output().map_err(|e| e.to_string())?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let limit = Duration::from_secs(if program.ends_with("osascript") { 120 } else { 8 });
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill(); let _ = child.wait();
+            return Err(format!("系统命令超时：{program}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let o = child.wait_with_output().map_err(|e| e.to_string())?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).into());
     }
     Ok(String::from_utf8_lossy(&o.stdout).into())
 }
+// Only a listener owned by our current child can make a loopback proxy ours.
+fn own_proxy_endpoint(host: &str, port: &str, owned: bool) -> bool {
+    owned && matches!(host, "127.0.0.1" | "localhost" | "::1") && port == "17890"
+}
+#[cfg(target_os = "macos")]
+fn detect_existing_proxy(owned: bool) -> Result<bool, String> {
+    let text = run("/usr/sbin/scutil", &["--proxy"])?;
+    Ok(mac_external_proxy(&text, owned))
+}
+#[cfg(any(target_os = "macos", test))]
+fn mac_external_proxy(text: &str, owned: bool) -> bool {
+    let value = |key: &str| text.lines().find_map(|line| {
+        let (k, v) = line.trim().split_once(':')?;
+        (k.trim() == key).then(|| v.trim())
+    }).unwrap_or("");
+    if ["ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"].iter().any(|k| value(k) == "1") { return true; }
+    ["HTTP", "HTTPS", "SOCKS"].iter().any(|kind| value(&format!("{kind}Enable")) == "1"
+        && !own_proxy_endpoint(value(&format!("{kind}Proxy")), value(&format!("{kind}Port")), owned))
+}
+#[cfg(target_os = "windows")]
+fn detect_existing_proxy(owned: bool) -> Result<bool, String> {
+    let text = run("powershell", &["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' | Select-Object ProxyEnable,ProxyServer,AutoConfigURL,AutoDetect | ConvertTo-Json -Compress"])?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(windows_external_proxy(&value, owned))
+}
+#[cfg(any(target_os = "windows", test))]
+fn windows_external_proxy(v: &Value, owned: bool) -> bool {
+    if v["AutoConfigURL"].as_str().is_some_and(|s| !s.is_empty()) || v["AutoDetect"] == 1 || v["AutoDetect"] == true { return true; }
+    if v["ProxyEnable"] != 1 { return false; }
+    let server = v["ProxyServer"].as_str().unwrap_or("");
+    !server.split(';').filter(|s| !s.trim().is_empty()).all(|entry| {
+        let endpoint = entry.trim().rsplit('=').next().unwrap_or("");
+        endpoint.rsplit_once(':').is_some_and(|(host, port)| own_proxy_endpoint(host, port, owned))
+    }) || server.is_empty()
+}
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn detect_existing_proxy(_owned: bool) -> Result<bool, String> { Ok(false) }
+
 #[cfg(target_os = "macos")]
 fn proxy_enable() -> Result<(), String> {
     let path = home().join("proxy-backup.json");
     if path.exists() {
-        let _ = proxy_restore();
+        proxy_restore()?;
     }
     let ns = "/usr/sbin/networksetup";
     let services = run(ns, &["-listallnetworkservices"])?;
@@ -990,7 +1234,9 @@ fn proxy_enable() -> Result<(), String> {
             if get("Authenticated Proxy Enabled:") == "1" {
                 continue;
             }
-            backup.push(json!({"service":s,"kind":kind,"enabled":get("Enabled:")=="Yes","server":get("Server:"),"port":get("Port:")}));
+            let bypass = run(ns, &["-getproxybypassdomains", s])?;
+            let bypass: Vec<&str> = bypass.lines().filter(|line| !line.is_empty() && !line.starts_with("There aren't any")).collect();
+            backup.push(json!({"service":s,"kind":kind,"enabled":get("Enabled:")=="Yes","server":get("Server:"),"port":get("Port:"),"bypass":bypass}));
         }
     }
     if backup.is_empty() {
@@ -998,13 +1244,14 @@ fn proxy_enable() -> Result<(), String> {
     }
     write_private(&path, &serde_json::to_vec(&backup).unwrap())?;
     let mut applied = 0usize;
+    let mut failed = false;
     let mut seen_services = std::collections::HashSet::new();
     for b in &backup {
         let s = b["service"].as_str().unwrap();
         let kind = b["kind"].as_str().unwrap();
         if kind == "socksfirewall" {
             // Explicitly ensure SOCKS5 system proxy is OFF to avoid macOS/Electron/Telegram conflicts
-            let _ = run(ns, &["-setsocksfirewallproxystate", s, "off"]);
+            if run(ns, &["-setsocksfirewallproxystate", s, "off"]).is_err() { failed = true; }
             continue;
         }
         if run(ns, &[&format!("-set{kind}proxy"), s, "127.0.0.1", "17890"]).is_ok()
@@ -1012,7 +1259,7 @@ fn proxy_enable() -> Result<(), String> {
         {
             applied += 1;
             if seen_services.insert(s.to_string()) {
-                let _ = run(
+                if run(
                     ns,
                     &[
                         "-setproxybypassdomains",
@@ -1024,13 +1271,13 @@ fn proxy_enable() -> Result<(), String> {
                         "172.16.0.0/12",
                         "192.168.0.0/16",
                     ],
-                );
+                ).is_err() { failed = true; }
             }
-        }
+        } else { failed = true; }
     }
-    if applied == 0 {
-        let _ = proxy_restore();
-        return Err("设置系统代理失败，请检查网络权限".into());
+    if applied == 0 || failed {
+        proxy_restore().map_err(|e| format!("设置系统代理失败，恢复未完成：{e}"))?;
+        return Err("设置系统代理失败，已恢复原设置，请检查网络权限".into());
     }
     Ok(())
 }
@@ -1044,23 +1291,38 @@ fn proxy_restore() -> Result<(), String> {
     let list: Vec<Value> =
         serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+    let mut failures = Vec::new();
+    let mut restored = std::collections::HashSet::new();
     for b in list {
-        let s = b["service"].as_str().ok_or("Bad backup")?;
-        let k = b["kind"].as_str().ok_or("Bad backup")?;
-        let host = b["server"].as_str().unwrap_or("");
-        let port = b["port"].as_str().unwrap_or("0");
-        if !host.is_empty() && port != "0" {
-            let _ = run(ns, &[&format!("-set{k}proxy"), s, host, port]);
-        }
-        let _ = run(
-            ns,
-            &[
-                &format!("-set{k}proxystate"),
-                s,
-                if b["enabled"] == true { "on" } else { "off" },
-            ],
-        );
+        let result = (|| -> Result<(), String> {
+            let s = b["service"].as_str().ok_or("Bad backup")?;
+            let k = b["kind"].as_str().ok_or("Bad backup")?;
+            let host = b["server"].as_str().unwrap_or("");
+            let port = b["port"].as_str().unwrap_or("0");
+            if !host.is_empty() && port != "0" {
+                run(ns, &[&format!("-set{k}proxy"), s, host, port])?;
+            }
+            run(
+                ns,
+                &[
+                    &format!("-set{k}proxystate"),
+                    s,
+                    if b["enabled"] == true { "on" } else { "off" },
+                ],
+            )?;
+            if restored.insert(s.to_owned()) {
+                if let Some(domains) = b["bypass"].as_array() {
+                    let mut args = vec!["-setproxybypassdomains", s];
+                    args.extend(domains.iter().filter_map(Value::as_str));
+                    if domains.is_empty() { args.push("Empty"); }
+                    run(ns, &args)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result { failures.push(e); }
     }
+    if !failures.is_empty() { return Err(failures.join("；")); }
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
 #[cfg(target_os = "windows")]
@@ -1077,12 +1339,13 @@ fn win_refresh_proxy() {
 #[cfg(target_os = "windows")]
 fn proxy_enable() -> Result<(), String> {
     let path = home().join("proxy-backup.json");
-    if path.exists() {
-        let _ = proxy_restore();
-    }
+    if path.exists() { proxy_restore()?; }
     let s = run("powershell", &["-NoProfile", "-Command", "Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' | Select-Object ProxyEnable,ProxyServer,ProxyOverride | ConvertTo-Json -Compress"])?;
     write_private(&path, s.as_bytes())?;
-    run("powershell", &["-NoProfile", "-Command", "$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty $p ProxyEnable 1; Set-ItemProperty $p ProxyServer '127.0.0.1:17890'; Set-ItemProperty $p ProxyOverride 'localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>'"])?;
+    if let Err(error) = run("powershell", &["-NoProfile", "-Command", "$ErrorActionPreference='Stop'; $p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Set-ItemProperty $p ProxyEnable 1; Set-ItemProperty $p ProxyServer '127.0.0.1:17890'; Set-ItemProperty $p ProxyOverride 'localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>'"]) {
+        proxy_restore().map_err(|e| format!("{error}；恢复未完成：{e}"))?;
+        return Err(error);
+    }
     win_refresh_proxy();
     Ok(())
 }
@@ -1092,7 +1355,7 @@ fn proxy_restore() -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
-    let script = format!("$b=Get-Content -LiteralPath '{}' | ConvertFrom-Json; $p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; foreach($n in 'ProxyEnable','ProxyServer','ProxyOverride'){{if($null -eq $b.$n){{Remove-ItemProperty $p $n -ErrorAction SilentlyContinue}}else{{Set-ItemProperty $p $n $b.$n}}}}", path.display().to_string().replace('\'', "''"));
+    let script = format!("$ErrorActionPreference='Stop'; $b=Get-Content -LiteralPath '{}' | ConvertFrom-Json; $p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; foreach($n in 'ProxyEnable','ProxyServer','ProxyOverride'){{if($null -eq $b.$n){{Remove-ItemProperty $p $n -ErrorAction SilentlyContinue}}else{{Set-ItemProperty $p $n $b.$n}}}}", path.display().to_string().replace('\'', "''"));
     run("powershell", &["-NoProfile", "-Command", &script])?;
     win_refresh_proxy();
     std::fs::remove_file(path).map_err(|e| e.to_string())
@@ -1132,14 +1395,13 @@ pub async fn core_connect(
     selected_group: Option<String>, selected_node: Option<String>,
 ) -> Result<Value, String> {
     let _guard = c.gate.lock().await;
-    let _ = (system_proxy, tun_mode, allow_lan, ipv6);
+    let _ = (system_proxy, tun_mode);
     let mut v = config()?;
     v["mixed-port"] = 17890.into();
     v["external-controller"] = "127.0.0.1:19090".into();
     v["secret"] = "".into();
-    v["allow-lan"] = false.into();
-    // Match the native IPv4-only VPN Builder.
-    v["ipv6"] = false.into();
+    v["allow-lan"] = allow_lan.into();
+    v["ipv6"] = ipv6.into();
     if let Some(m) = v.as_mapping_mut() {
         m.remove(serde_yaml::Value::from("interface-name"));
         m.remove(serde_yaml::Value::from("routing-mark"));
@@ -1148,7 +1410,7 @@ pub async fn core_connect(
     v["dns"]["enable"] = true.into();
     v["dns"]["listen"] = "127.0.0.1:1053".into();
     v["dns"]["enhanced-mode"] = "fake-ip".into();
-    v["dns"]["ipv6"] = false.into();
+    v["dns"]["ipv6"] = ipv6.into();
     v["dns"]["default-nameserver"] = serde_yaml::to_value(json!(["223.5.5.5", "119.29.29.29"]))
         .map_err(|e| e.to_string())?;
     v["dns"]["nameserver"] = serde_yaml::to_value(json!(["223.5.5.5", "119.29.29.29"]))
@@ -1184,9 +1446,232 @@ pub async fn android_core_ready(group: Option<String>, name: Option<String>) -> 
         tokio::time::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
     }
     if !ready { return Err(format!("Android Mihomo 启动超时\n{}", core_log_tail(6)?)); }
+    let group_name = group.unwrap_or_else(|| "恒汐云".into());
+    let selected_target = name.clone().unwrap_or_else(|| group_name.clone());
     if let Some(name) = name {
-        core_select_node(group.unwrap_or_else(|| "恒汐云".into()), name).await?;
+        core_select_node(group_name.clone(), name).await?;
     }
-    // Android readiness depends on the controller and selected node, not an external probe.
-    Ok(json!({"connected":true,"verified":true,"tunActive":true}))
+    // Verify the real proxy tunnel via Mihomo's controller API instead of an OS loopback
+    // reqwest HTTPS proxy request, which fails on Android with "error sending request".
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut verified_delay = None;
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match verify_node_via_api(&selected_target).await {
+            Ok(ms) => {
+                verified_delay = Some(ms);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+            }
+        }
+    }
+    let Some(delay) = verified_delay else {
+        let tail = core_log_tail(4).unwrap_or_default();
+        return Err(format!("VPN 出口验证失败：{last_err}\n{tail}"));
+    };
+    Ok(json!({"connected":true,"verified":true,"tunActive":true,"delay":delay}))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn mac_proxy_detection_respects_ownership_socks_and_pac() {
+        let own = "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 17890";
+        assert!(mac_external_proxy(own, false));
+        assert!(!mac_external_proxy(own, true));
+        assert!(mac_external_proxy("HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890", true));
+        assert!(mac_external_proxy("SOCKSEnable : 1\nSOCKSProxy : localhost\nSOCKSPort : 1080", false));
+        assert!(mac_external_proxy("ProxyAutoConfigEnable : 1", true));
+        assert!(mac_external_proxy("ProxyAutoDiscoveryEnable : 1", false));
+        assert!(!mac_external_proxy("HTTPEnable : 0", false));
+    }
+    #[test]
+    fn windows_proxy_detection_handles_per_protocol_endpoints_and_pac() {
+        let own = json!({"ProxyEnable":1,"ProxyServer":"http=127.0.0.1:17890;https=localhost:17890"});
+        assert!(!windows_external_proxy(&own, true));
+        assert!(windows_external_proxy(&own, false));
+        assert!(windows_external_proxy(&json!({"ProxyEnable":1,"ProxyServer":"127.0.0.1:7890"}), true));
+        assert!(windows_external_proxy(&json!({"AutoConfigURL":"https://example.invalid/proxy.pac"}), false));
+        assert!(!windows_external_proxy(&json!({"ProxyEnable":0}), false));
+    }
+    #[test]
+    fn windows_non_admin_forces_tun_off_without_changing_mixed_port() {
+        let mut v: serde_yaml::Value = serde_yaml::from_str("tun:\n  enable: true\nmixed-port: 17890\n").unwrap();
+        enforce_windows_tun_policy(&mut v, false);
+        assert_eq!(v["tun"]["enable"].as_bool(), Some(false));
+        assert_eq!(v["mixed-port"].as_u64(), Some(17890));
+        v["tun"]["enable"] = true.into();
+        enforce_windows_tun_policy(&mut v, true);
+        assert_eq!(v["tun"]["enable"].as_bool(), Some(true));
+    }
+    #[tokio::test]
+    async fn proxy_port_wait_retries_cold_start() {
+        let mut attempts = 0;
+        wait_for_proxy_port_with(Duration::from_secs(1), || {
+            attempts += 1;
+            std::future::ready(Ok(attempts == 3))
+        }).await.unwrap();
+        assert_eq!(attempts, 3);
+    }
+    #[tokio::test]
+    async fn proxy_port_wait_reports_timeout_and_crash_separately() {
+        let error = wait_for_proxy_port_with(Duration::ZERO, || std::future::ready(Ok(false))).await.unwrap_err();
+        assert!(error.contains("代理端口未就绪"));
+        let crash = wait_for_proxy_port_with(Duration::from_secs(4), || std::future::ready(Err("内核提前退出".into()))).await.unwrap_err();
+        assert_eq!(crash, "内核提前退出");
+    }
+    #[tokio::test]
+    async fn proxy_egress_http_first_fallback_and_three_attempts() {
+        let mut calls = Vec::new();
+        proxy_204_with(|url| {
+            calls.push(url);
+            std::future::ready(Ok(if calls.len() == 3 { 204 } else { 200 }))
+        }).await.unwrap();
+        assert_eq!(calls, EGRESS_URLS);
+        calls.clear();
+        let error = proxy_204_with(|url| {
+            calls.push(url);
+            std::future::ready(Ok(503))
+        }).await.unwrap_err();
+        assert_eq!(calls, EGRESS_URLS.repeat(3));
+        assert!(error.contains("HTTP 503"));
+    }
+    #[tokio::test]
+    async fn proxy_egress_stops_at_first_204_and_keeps_timeout_detail() {
+        let mut calls = 0;
+        proxy_204_with(|_| { calls += 1; std::future::ready(Ok(204)) }).await.unwrap();
+        assert_eq!(calls, 1);
+        let error = proxy_204_with(|_| std::future::ready(Err("请求超时".into()))).await.unwrap_err();
+        assert!(error.contains("请求超时"));
+    }
+    #[test]
+    fn occupied_port_fails_before_any_system_proxy_mutation() {
+        let mut attempts = Vec::new();
+        let result = check_ports_with(&[17890, 19090], |port| {
+            attempts.push(port);
+            if port == 19090 { Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)) } else { Ok(()) }
+        });
+        assert!(result.unwrap_err().contains("19090"));
+        assert_eq!(attempts, [17890, 19090]);
+        assert!(check_ports_with(&[17890, 19090], |_| Ok(())).is_ok());
+    }
+    #[test]
+    fn generated_config_enables_unified_delay() {
+        let mut v: serde_yaml::Value = serde_yaml::from_str("unified-delay: false\nproxies: []\n").unwrap();
+        apply_physical_interface(&mut v);
+        let yaml = serde_yaml::to_string(&v).unwrap();
+        assert!(yaml.contains("unified-delay: true"));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disconnect_retains_eperm_child_and_reconnect_reloads_owned_idle_core() {
+        let c = Core::default();
+        *c.child.lock().unwrap() = Some(Command::new("sleep").arg("60").spawn().unwrap());
+        let mut calls = Vec::new();
+        c.quiesce_with(|method, path, body| {
+            calls.push((method, path, body));
+            std::future::ready(Ok(json!({})))
+        }).await.unwrap();
+        assert_eq!(calls, vec![
+            (reqwest::Method::DELETE, "/connections", json!(null)),
+            (reqwest::Method::PATCH, "/configs", json!({"tun":{"enable":false},"allow-lan":false,"mixed-port":0})),
+        ]);
+        let mut signals = Vec::new();
+        let alive = terminate_child_with(&mut c.child.lock().unwrap(), |_, force| {
+            signals.push(force);
+            Err(std::io::Error::from_raw_os_error(1)) // EPERM without needing root.
+        }, || {}).unwrap();
+        let owned = owns_running_core(&c).unwrap();
+        let idle = c.idle.load(Ordering::Relaxed);
+        let own_proxy = "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 17890";
+        let external = mac_external_proxy(own_proxy, owned);
+        let mut reloads = Vec::new();
+        let reloaded = reload_owned_core_with(&c, |method, path, body| {
+            reloads.push((method, path, body));
+            std::future::ready(Ok(json!({"version":"v1.19.0"})))
+        }).await.unwrap();
+        // Clean up the actual unprivileged fixture before making assertions.
+        let mut p = c.child.lock().unwrap().take().unwrap();
+        p.kill().unwrap();
+        p.wait().unwrap();
+        assert!(alive && owned && idle && !external && reloaded);
+        assert_eq!(signals, [false, true]);
+        assert_eq!(reloads, vec![
+            (reqwest::Method::GET, "/version", json!(null)),
+            (reqwest::Method::PUT, "/configs?force=true", json!({"path":home().join("config.yaml")})),
+        ]);
+        assert!(!c.idle.load(Ordering::Relaxed));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn terminated_child_releases_ownership() {
+        let c = Core::default();
+        let mut p = Command::new("sleep").arg("60").spawn().unwrap();
+        p.kill().unwrap();
+        p.wait().unwrap();
+        *c.child.lock().unwrap() = Some(p);
+        assert!(!terminate_child_with(&mut c.child.lock().unwrap(), |_, _| panic!("already exited"), || {}).unwrap());
+        assert!(!owns_running_core(&c).unwrap());
+    }
+    #[tokio::test]
+    async fn unowned_core_is_never_reloaded() {
+        let c = Core::default();
+        let mut requests = 0;
+        assert!(!reload_owned_core_with(&c, |_, _, _| {
+            requests += 1;
+            std::future::ready(Ok(json!({})))
+        }).await.unwrap());
+        assert_eq!(requests, 0);
+    }
+    #[test]
+    fn genuine_external_proxy_still_detected_with_owned_core() {
+        assert!(mac_external_proxy("HTTPEnable : 1\nHTTPProxy : 192.0.2.1\nHTTPPort : 17890", true));
+        assert!(mac_external_proxy("HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7890", true));
+        assert!(windows_external_proxy(&json!({"ProxyEnable":1,"ProxyServer":"192.0.2.1:17890"}), true));
+    }
+    #[tokio::test]
+    async fn unified_delay_uses_minimum_of_real_cold_and_warm_samples() {
+        for (samples, expected) in [([Some(81), Some(24)], Some(24)), ([Some(24), Some(81)], Some(24)), ([Some(0), Some(5)], Some(0))] {
+            let mut samples = samples.into_iter();
+            let mut calls = Vec::new();
+            let delay = unified_delay_with(|url, timeout| {
+                calls.push((url, timeout));
+                std::future::ready(samples.next().unwrap())
+            }).await;
+            assert_eq!(delay, expected);
+            assert_eq!(calls, [(DELAY_PRIMARY, 4500), (DELAY_PRIMARY, 3500)]);
+        }
+    }
+    #[tokio::test]
+    async fn unified_delay_preserves_success_when_warm_probe_fails() {
+        let mut samples = [Some(37), None].into_iter();
+        assert_eq!(unified_delay_with(|_, _| std::future::ready(samples.next().unwrap())).await, Some(37));
+    }
+    #[tokio::test]
+    async fn unified_delay_retries_failed_primary_on_fallback() {
+        let mut calls = Vec::new();
+        let mut samples = [None, Some(49)].into_iter();
+        let delay = unified_delay_with(|url, timeout| {
+            calls.push((url, timeout));
+            std::future::ready(samples.next().unwrap())
+        }).await;
+        assert_eq!(delay, Some(49));
+        assert_eq!(calls, [(DELAY_PRIMARY, 4500), (DELAY_FALLBACK, 5000)]);
+    }
+    #[tokio::test]
+    async fn unified_delay_never_fabricates_a_failed_measurement() {
+        assert_eq!(unified_delay_with(|_, _| std::future::ready(None)).await, None);
+    }
+    #[test]
+    fn udp_only_nodes_skip_disconnected_tcp_tests() {
+        for kind in ["Hysteria2", "hy2", "Hysteria", "TUIC", "WireGuard"] { assert!(udp_only(kind)); }
+        for kind in ["VLESS Reality", "Trojan", "VMess", "Shadowsocks", "AnyTLS"] { assert!(!udp_only(kind)); }
+    }
+
 }
